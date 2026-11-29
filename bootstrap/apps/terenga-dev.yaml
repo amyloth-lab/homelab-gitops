@@ -1,0 +1,18 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: terenga-dev
+  namespace: argocd
+spec:
+  project: applications
+  source:
+    repoURL: "git@github.com:amyloth-lab/homelab-gitops.git"
+    targetRevision: main
+    path: apps/terenga/overlays/dev
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: terenga-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
