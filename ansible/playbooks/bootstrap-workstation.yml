@@ -1,0 +1,53 @@
+---
+- name: Bootstrap WSL AlmaLinux Workstation CI/CD & GitOps CLI Tools
+  hosts: workstation
+  become: true
+  vars:
+    age_version: "1.3.2"
+    sops_version: "3.13.3"
+    install_dir: "/usr/local/bin"
+
+  tasks:
+    - name: Ensure prerequisite archive and download utilities are installed
+      ansible.builtin.dnf:
+        name:
+          - curl
+          - tar
+          - gzip
+        state: present
+
+    - name: Download and extract Age binary
+      ansible.builtin.unarchive:
+        src: "https://github.com/FiloSottile/age/releases/download/v{{ age_version }}/age-v{{ age_version }}-linux-amd64.tar.gz"
+        dest: "/tmp"
+        remote_src: true
+        creates: "/tmp/age/age"
+
+    - name: Install age and age-keygen to {{ install_dir }}
+      ansible.builtin.copy:
+        src: "/tmp/age/{{ item }}"
+        dest: "{{ install_dir }}/{{ item }}"
+        mode: "0755"
+        remote_src: true
+      loop:
+        - age
+        - age-keygen
+
+    - name: Download SOPS binary to {{ install_dir }}
+      ansible.builtin.get_url:
+        url: "https://github.com/getsops/sops/releases/download/v{{ sops_version }}/sops-v{{ sops_version }}.linux.amd64"
+        dest: "{{ install_dir }}/sops"
+        mode: "0755"
+
+    - name: Verify age and sops versions
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - "age --version"
+        - "sops --version"
+      register: tool_versions
+      changed_when: false
+
+    - name: Display installed tool versions
+      ansible.builtin.debug:
+        msg: "{{ item.stdout }}"
+      loop: "{{ tool_versions.results }}"
