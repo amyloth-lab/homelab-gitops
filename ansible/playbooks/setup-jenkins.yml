@@ -1,0 +1,126 @@
+---
+- name: Configure and Harden Jenkins CI Server on Oracle Linux 8.10
+  hosts: jenkins
+  become: true
+  vars_files:
+   - ../group_vars/jenkins.yml
+
+  tasks:
+    - name: Install base utilities, Java 21, and Podman container tools
+      ansible.builtin.dnf:
+        name:
+          - git
+          - curl
+          - tar
+          - gzip
+          - fontconfig
+          - java-21-openjdk-devel
+          - podman
+          - buildah
+          - skopeo
+          - firewalld
+        state: present
+
+    - name: Import Jenkins LTS RPM GPG key
+      ansible.builtin.rpm_key:
+        state: present
+        key: https://pkg.jenkins.io/rpm-stable/jenkins.io-2026.key
+
+    - name: Configure official Jenkins LTS YUM/DNF repository
+      ansible.builtin.yum_repository:
+        name: jenkins
+        description: Jenkins-stable
+        baseurl: https://pkg.jenkins.io/rpm-stable
+        gpgcheck: true
+        gpgkey: https://pkg.jenkins.io/rpm-stable/jenkins.io-2026.key
+        enabled: true
+
+    - name: Ensure Jenkins LTS package is present
+      ansible.builtin.dnf:
+        name: jenkins
+        state: present
+
+    - name: Create systemd drop-in directory for Jenkins overrides
+      ansible.builtin.file:
+        path: /etc/systemd/system/jenkins.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Configure Jenkins systemd override for JVM heap and HTTP port
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/jenkins.service.d/override.conf
+        mode: "0644"
+        content: |
+          [Service]
+          Environment="JAVA_OPTS={{ jenkins_java_opts }}"
+          Environment="JENKINS_PORT={{ jenkins_http_port }}"
+      notify:
+        - Reload systemd
+        - Restart Jenkins
+
+    - name: Download and extract Age binary for CI secret operations
+      ansible.builtin.unarchive:
+        src: "https://github.com/FiloSottile/age/releases/download/v{{ age_version }}/age-v{{ age_version }}-linux-amd64.tar.gz"
+        dest: "/tmp"
+        remote_src: true
+        creates: "/tmp/age/age"
+
+    - name: Install age and age-keygen to /usr/local/bin
+      ansible.builtin.copy:
+        src: "/tmp/age/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
+        mode: "0755"
+        remote_src: true
+      loop:
+        - age
+        - age-keygen
+
+    - name: Install SOPS binary to /usr/local/bin
+      ansible.builtin.get_url:
+        url: "https://github.com/getsops/sops/releases/download/v{{ sops_version }}/sops-v{{ sops_version }}.linux.amd64"
+        dest: "/usr/local/bin/sops"
+        mode: "0755"
+
+    - name: Ensure firewalld is running and enabled
+      ansible.builtin.systemd:
+        name: firewalld
+        state: started
+        enabled: true
+
+    - name: Allow Jenkins HTTP port through firewalld
+      ansible.posix.firewalld:
+        port: "{{ jenkins_http_port }}/tcp"
+        permanent: true
+        state: enabled
+        immediate: true
+
+    - name: Ensure Jenkins service is started and enabled
+      ansible.builtin.systemd:
+        name: jenkins
+        daemon_reload: true
+        state: started
+        enabled: true
+
+    - name: Verify Podman, SOPS, and Age versions on Jenkins VM
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - "podman --version"
+        - "/usr/local/bin/sops --version"
+        - "/usr/local/bin/age --version"
+      register: ci_tools
+      changed_when: false
+
+    - name: Display installed CI tool versions
+      ansible.builtin.debug:
+        msg: "{{ item.stdout }}"
+      loop: "{{ ci_tools.results }}"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart Jenkins
+      ansible.builtin.systemd:
+        name: jenkins
+        state: restarted
