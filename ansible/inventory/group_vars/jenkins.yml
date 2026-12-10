@@ -3,3 +3,7 @@ jenkins_http_port: 8080
 jenkins_java_opts: "-Djava.awt.headless=true -Xms512m -Xmx1536m"
 sops_version: "3.13.3"
 age_version: "1.3.2"
+
+# Podman 5 + Pasta + Quadlet configuration
+jenkins_user: "jenkins"
+quadlet_system_dir: "/etc/containers/systemd"

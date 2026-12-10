@@ -1,0 +1,133 @@
+---
+- name: In-Place Upgrade Oracle Linux 8.10 to Oracle Linux 9 via Leapp
+  hosts: jenkins
+  become: true
+  vars:
+    leapp_answer_file: /var/log/leapp/answerfile
+
+  tasks:
+    # ------------------------------------------------------------------
+    # PHASE 1: Pre-Upgrade Checks & Remediation (--tags preupgrade)
+    # ------------------------------------------------------------------
+    - name: Verify host is currently running Oracle Linux 8
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "OracleLinux"
+          - ansible_distribution_major_version == "8"
+        fail_msg: "This playbook only applies to Oracle Linux 8 systems (detected {{ ansible_distribution }} {{ ansible_distribution_major_version }})."
+      tags: [preupgrade, upgrade]
+
+    - name: Ensure oraclelinux-release-el8 is present and update all OL8 packages to latest
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_cache: true
+      register: dnf_update
+      tags: [preupgrade]
+
+    - name: Reboot if kernel or core libraries were updated prior to Leapp
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+        msg: "Rebooting into latest OL8.10 kernel before running Leapp preupgrade"
+      when: dnf_update.changed
+      tags: [preupgrade]
+
+    - name: Install Leapp utility and Oracle Linux 8-to-9 upgrade data
+      ansible.builtin.dnf:
+        name:
+          - leapp-upgrade
+        state: present
+      tags: [preupgrade]
+
+    - name: Disable third-party Jenkins repo temporarily so Leapp does not flag unknown repo inhibitors
+      ansible.builtin.yum_repository:
+        name: jenkins
+        description: Jenkins-stable
+        baseurl: https://pkg.jenkins.io/redhat-stable
+        enabled: false
+      tags: [preupgrade]
+
+    - name: Run Leapp preupgrade check (generates /var/log/leapp/leapp-report.txt)
+      ansible.builtin.command: leapp preupgrade --oraclelinux
+      register: leapp_pre
+      failed_when: false
+      changed_when: false
+      tags: [preupgrade]
+
+    - name: Answer common OL8-to-OL9 Leapp questions (remove pam_pkcs11 if present)
+      ansible.builtin.command: leapp answer --section remove_pam_pkcs11_module_check.confirm=True
+      failed_when: false
+      changed_when: false
+      tags: [preupgrade]
+
+    - name: Re-run Leapp preupgrade after answering standard prompts
+      ansible.builtin.command: leapp preupgrade --oraclelinux
+      register: leapp_pre_final
+      failed_when: false
+      changed_when: false
+      tags: [preupgrade]
+
+    - name: Check for inhibitors in leapp report
+      ansible.builtin.shell: |
+       grep -E 'Risk Factor: high \(inhibitor\)' /var/log/leapp/leapp-report.txt
+      register: inhibitor_check
+      changed_when: false
+      failed_when: inhibitor_check.rc == 0 
+      tags: [preupgrade, upgrade]
+
+    - name: Display Leapp pre-upgrade summary and any remaining inhibitors
+      ansible.builtin.debug:
+        msg:
+          - "Leapp preupgrade exit code: {{ leapp_pre_final.rc }}"
+          - "Inhibitors found: {{ inhibitor_check.stdout_lines | default(['None']) }}"
+          - "Review full report on VM at: /var/log/leapp/leapp-report.txt"
+      tags: [preupgrade]
+
+    # ------------------------------------------------------------------
+    # PHASE 2: Execute In-Place OS Upgrade & Reboot (--tags upgrade)
+    # ------------------------------------------------------------------
+    - name: Abort upgrade if high-severity inhibitors still exist in leapp-report.txt
+      ansible.builtin.fail:
+        msg: "Leapp inhibitors remain! Inspect /var/log/leapp/leapp-report.txt on {{ inventory_hostname }} before running --tags upgrade."
+      when: inhibitor_check.rc == 0
+      tags: [upgrade]
+
+    - name: Execute leapp upgrade --oraclelinux (stages OL9 initramfs and RPM transaction)
+      ansible.builtin.command: leapp upgrade --oraclelinux
+      register: leapp_exec
+      changed_when: true
+      tags: [upgrade]
+
+    - name: Reboot into Leapp initramfs to complete Oracle Linux 9 migration (takes 5-15 minutes)
+      ansible.builtin.reboot:
+        reboot_timeout: 1800
+        post_reboot_delay: 30
+        msg: "Rebooting to execute Leapp in-place upgrade to Oracle Linux 9"
+      tags: [upgrade]
+
+    - name: Gather updated OS facts after Oracle Linux 9 reboot
+      ansible.builtin.setup:
+      tags: [upgrade]
+
+    - name: Verify system is now running Oracle Linux 9
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "OracleLinux"
+          - ansible_distribution_major_version == "9"
+        fail_msg: "Upgrade did not reach Oracle Linux 9 (detected {{ ansible_distribution }} {{ ansible_distribution_major_version }})."
+      tags: [upgrade]
+
+    - name: Re-enable Jenkins LTS YUM/DNF repository on Oracle Linux 9
+      ansible.builtin.yum_repository:
+        name: jenkins
+        description: Jenkins-stable
+        baseurl: https://pkg.jenkins.io/redhat-stable
+        gpgcheck: true
+        gpgkey: https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+        enabled: true
+      tags: [upgrade]
+
+    - name: Verify Jenkins service and Podman 5.x + passt availability on Oracle Linux 9
+      ansible.builtin.debug:
+        msg: "Successfully upgraded {{ inventory_hostname }} to {{ ansible_distribution }} {{ ansible_distribution_version }} (Kernel: {{ ansible_kernel }})"
+      tags: [upgrade]

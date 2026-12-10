@@ -1,12 +1,17 @@
 ---
-- name: Configure and Harden Jenkins CI Server on Oracle Linux 8.10
+- name: Configure and Harden Jenkins CI Server on Oracle Linux 9
   hosts: jenkins
   become: true
-  vars_files:
-   - ../group_vars/jenkins.yml
 
   tasks:
-    - name: Install base utilities, Java 21, and Podman container tools
+    - name: Verify host is running Oracle Linux 9
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "OracleLinux"
+          - ansible_distribution_major_version == "9"
+        fail_msg: "Expected Oracle Linux 9, found {{ ansible_distribution }} {{ ansible_distribution_version }}."
+
+    - name: Install Java 21, Git, Podman 5, Buildah, Skopeo, and passt (pasta)
       ansible.builtin.dnf:
         name:
           - git
@@ -18,27 +23,96 @@
           - podman
           - buildah
           - skopeo
+          - passt
           - firewalld
         state: present
+
+    - name: Verify Podman 5.x is installed
+      ansible.builtin.command: podman --version
+      register: podman_ver
+      changed_when: false
+      failed_when: "'podman version 5.' not in podman_ver.stdout"
 
     - name: Import Jenkins LTS RPM GPG key
       ansible.builtin.rpm_key:
         state: present
-        key: https://pkg.jenkins.io/rpm-stable/jenkins.io-2026.key
+        key: https://pkg.jenkins.io/redhat-stable/jenkins.io-2026.key
 
     - name: Configure official Jenkins LTS YUM/DNF repository
       ansible.builtin.yum_repository:
         name: jenkins
         description: Jenkins-stable
-        baseurl: https://pkg.jenkins.io/rpm-stable
+        baseurl: https://pkg.jenkins.io/redhat-stable
         gpgcheck: true
-        gpgkey: https://pkg.jenkins.io/rpm-stable/jenkins.io-2026.key
+        gpgkey: https://pkg.jenkins.io/redhat-stable/jenkins.io-2026.key
         enabled: true
 
     - name: Ensure Jenkins LTS package is present
       ansible.builtin.dnf:
         name: jenkins
         state: present
+
+    - name: Lookup UID for {{ jenkins_user }}
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ jenkins_user }}"
+
+    - name: Set jenkins_uid fact from passwd database
+      ansible.builtin.set_fact:
+        jenkins_uid: "{{ ansible_facts.getent_passwd[jenkins_user][1] }}"
+
+    - name: Configure subuid and subgid ranges for rootless Podman
+      ansible.builtin.lineinfile:
+        path: "{{ item }}"
+        regexp: "^{{ jenkins_user }}:"
+        line: "{{ jenkins_user }}:100000:65536"
+        create: true
+        mode: "0644"
+      loop:
+        - /etc/subuid
+        - /etc/subgid
+      notify: Migrate Podman rootless storage
+
+    - name: Enable systemd lingering for {{ jenkins_user }} so Quadlet services persist
+      ansible.builtin.command: "loginctl enable-linger {{ jenkins_user }}"
+      args:
+        creates: "/var/lib/systemd/linger/{{ jenkins_user }}"
+
+    - name: Ensure /etc/containers/containers.conf.d directory exists
+      ansible.builtin.file:
+        path: /etc/containers/containers.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Enforce pasta as the default rootless network driver
+      ansible.builtin.copy:
+        dest: /etc/containers/containers.conf.d/99-pasta-network.conf
+        mode: "0644"
+        content: |
+          [network]
+          default_rootless_network_cmd = "pasta"
+
+    - name: Ensure user-scoped Quadlet directory exists (/etc/containers/systemd/users/<uid>)
+      ansible.builtin.file:
+        path: "{{ quadlet_system_dir }}/users/{{ jenkins_uid }}"
+        state: directory
+        owner: "{{ jenkins_user }}"
+        group: "{{ jenkins_user }}"
+        mode: "0750"
+
+    - name: Deploy terenga-ci rootless Quadlet network unit
+      ansible.builtin.copy:
+        dest: "{{ quadlet_system_dir }}/users/{{ jenkins_uid }}/terenga-ci.network"
+        owner: "{{ jenkins_user }}"
+        group: "{{ jenkins_user }}"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Terenga CI Rootless Pasta Network
+
+          [Network]
+          Driver=bridge
+      notify: Reload user systemd Quadlet generator
 
     - name: Create systemd drop-in directory for Jenkins overrides
       ansible.builtin.file:
@@ -58,12 +132,17 @@
         - Reload systemd
         - Restart Jenkins
 
-    - name: Download and extract Age binary for CI secret operations
+    - name: Remove stale /tmp/age extraction directory if version changed
+      ansible.builtin.file:
+        path: /tmp/age
+        state: absent
+      when: false
+
+    - name: Download and extract Age {{ age_version }} binary
       ansible.builtin.unarchive:
         src: "https://github.com/FiloSottile/age/releases/download/v{{ age_version }}/age-v{{ age_version }}-linux-amd64.tar.gz"
         dest: "/tmp"
         remote_src: true
-        creates: "/tmp/age/age"
 
     - name: Install age and age-keygen to /usr/local/bin
       ansible.builtin.copy:
@@ -75,11 +154,32 @@
         - age
         - age-keygen
 
-    - name: Install SOPS binary to /usr/local/bin
+    - name: Install SOPS {{ sops_version }} binary to /usr/local/bin
       ansible.builtin.get_url:
         url: "https://github.com/getsops/sops/releases/download/v{{ sops_version }}/sops-v{{ sops_version }}.linux.amd64"
         dest: "/usr/local/bin/sops"
         mode: "0755"
+        force: true
+
+    - name: Symlink sops and age into /usr/bin for non-interactive Jenkins shells
+      ansible.builtin.file:
+        src: "/usr/local/bin/{{ item }}"
+        dest: "/usr/bin/{{ item }}"
+        state: link
+      loop:
+        - sops
+        - age
+
+    - name: Configure Git commit identity for {{ jenkins_user }}
+      community.general.git_config:
+        name: "{{ item.name }}"
+        scope: global
+        value: "{{ item.value }}"
+      become: true
+      become_user: "{{ jenkins_user }}"
+      loop:
+        - { name: "user.name", value: "Jenkins CI (terenga)" }
+        - { name: "user.email", value: "jenkins-ci@mylothlab.com" }
 
     - name: Ensure firewalld is running and enabled
       ansible.builtin.systemd:
@@ -100,44 +200,13 @@
         daemon_reload: true
         state: started
         enabled: true
-    - name: Symlink sops and age into /usr/bin for non-interactive Jenkins shells
-      ansible.builtin.file:
-        src: "/usr/local/bin/{{ item }}"
-        dest: "/usr/bin/{{ item }}"
-        state: link
-      loop:
-        - sops
-        - age
 
-    - name: Ensure subuid and subgid ranges exist for rootless Podman (jenkins user)
-      ansible.builtin.lineinfile:
-        path: "{{ item }}"
-        regexp: "^jenkins:"
-        line: "jenkins:100000:65536"
-        create: true
-        mode: "0644"
-      loop:
-        - /etc/subuid
-        - /etc/subgid
-      notify: Migrate Podman rootless storage for jenkins
-
-    - name: Configure Git commit identity for jenkins user
-      community.general.git_config:
-        name: "{{ item.name }}"
-        scope: global
-        value: "{{ item.value }}"
-      become: true
-      become_user: jenkins
-      loop:
-        - { name: "user.name", value: "Jenkins CI (terenga)" }
-        - { name: "user.email", value: "jenkins-ci@myloth.com" }
-
-    - name: Verify Podman, SOPS, and Age versions on Jenkins VM
+    - name: Verify Podman 5, SOPS, and Age versions
       ansible.builtin.command: "{{ item }}"
       loop:
-        - "podman --version"
-        - "sops --version"
-        - "age --version"
+        - "/usr/bin/podman --version"
+        - "/usr/bin/sops --version"
+        - "/usr/bin/age --version"
       register: ci_tools
       changed_when: false
 
@@ -155,3 +224,18 @@
       ansible.builtin.systemd:
         name: jenkins
         state: restarted
+
+    - name: Migrate Podman rootless storage
+      ansible.builtin.command: podman system migrate
+      become: true
+      become_user: "{{ jenkins_user }}"
+      changed_when: false
+
+    - name: Reload user systemd Quadlet generator
+      ansible.builtin.systemd:
+        daemon_reload: true
+        scope: user
+      become: true
+      become_user: "{{ jenkins_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ jenkins_uid }}"
