@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: terenga
+  labels:
+    app.kubernetes.io/name: terenga
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: terenga
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

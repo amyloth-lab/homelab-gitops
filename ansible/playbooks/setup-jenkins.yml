@@ -11,7 +11,7 @@
           - ansible_distribution_major_version == "9"
         fail_msg: "Expected Oracle Linux 9, found {{ ansible_distribution }} {{ ansible_distribution_version }}."
 
-    - name: Install Java 21, Git, Podman 5, Buildah, Skopeo, and passt (pasta)
+    - name: Install Java 25, Git, Podman 5, Buildah, Skopeo, and passt (pasta)
       ansible.builtin.dnf:
         name:
           - git
@@ -19,7 +19,7 @@
           - tar
           - gzip
           - fontconfig
-          - java-21-openjdk-devel
+          - java-25-openjdk-devel
           - podman
           - buildah
           - skopeo
@@ -239,3 +239,20 @@
       become_user: "{{ jenkins_user }}"
       environment:
         XDG_RUNTIME_DIR: "/run/user/{{ jenkins_uid }}"
+
+    - name: Ensure /var/lib/jenkins/.ssh directory exists
+      ansible.builtin.file:
+        path: /var/lib/jenkins/.ssh
+        state: directory
+        owner: "{{ jenkins_user }}"
+        group: "{{ jenkins_user }}"
+        mode: "0700"
+
+    - name: Add GitHub SSH host keys to jenkins known_hosts
+      ansible.builtin.known_hosts:
+        path: /var/lib/jenkins/.ssh/known_hosts
+        name: github.com
+        key: "{{ lookup('pipe', 'ssh-keyscan -t ed25519 github.com') }}"
+        state: present
+      become: true
+      become_user: "{{ jenkins_user }}"

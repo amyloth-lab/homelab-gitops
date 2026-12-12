@@ -1,0 +1,26 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: terenga-prod
+
+resources:
+  - ../../base
+  - httproute.yaml
+
+generators:
+  - ./ksops-generator.yaml
+
+configMapGenerator:
+  - name: terenga-config
+    literals:
+      - APP_ENV=prod
+      - APP_VERSION=0.1.0
+
+replicas:
+  - name: terenga
+    count: 3
+
+images:
+  - name: ghcr.io/amyloth-lab/terenga
+    newName: ghcr.io/amyloth-lab/terenga
+    newTag: 7a2a7b6
