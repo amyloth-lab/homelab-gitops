@@ -19,4 +19,4 @@ configMapGenerator:
 images:
   - name: ghcr.io/amyloth-lab/terenga
     newName: ghcr.io/amyloth-lab/terenga
-    newTag: "7a2a7b6"
+    newTag: "9133c04"
