@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: terenga
+  labels:
+    app.kubernetes.io/name: terenga
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: terenga
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

@@ -5,3 +5,6 @@ resources:
   - serviceaccount.yaml
   - deployment.yaml
   - service.yaml
+  - servicemonitor.yaml
+  - prometheusrule.yaml
+  - pdb.yaml

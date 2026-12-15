@@ -1,0 +1,30 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: terenga-alerts
+  labels:
+    app.kubernetes.io/name: terenga
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: terenga.rules
+      rules:
+        - alert: TerengaHighErrorRate
+          expr: |
+            sum(rate(http_requests_total{job="terenga",status=~"5.."}[5m])) by (namespace)
+            /
+            sum(rate(http_requests_total{job="terenga"}[5m])) by (namespace) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High HTTP 5xx error rate on terenga ({{ $labels.namespace }})"
+            description: "More than 5% of requests to terenga in {{ $labels.namespace }} returned 5xx over the last 5 minutes."
+        - alert: TerengaPodUnavailable
+          expr: kube_deployment_status_replicas_available{deployment="terenga"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No available terenga pods in {{ $labels.namespace }}"
+            description: "Deployment terenga in {{ $labels.namespace }} has 0 available replicas."
